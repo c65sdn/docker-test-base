@@ -1,0 +1,145 @@
+name: Test and release image
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RELEASE_IMAGE: c65sdn/test-base
+  TEST_IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    name: "Build docker image"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      tested: ${{ steps.key.outputs.tested }}
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+      - name: Set up docker buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Login to GitHub container registry
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # The key identifies the files the image is built from, so that merging a
+      # pull request releases the image tested there instead of a new build.
+      - name: Look for a tested image
+        id: key
+        run: |
+          key="$(git rev-parse HEAD:Dockerfile HEAD:bin HEAD:etc | sha256sum | cut -c1-16)"
+          tested=false
+          if docker buildx imagetools inspect "${TEST_IMAGE}:tested-${key}"; then tested=true; fi
+          echo "key=${key}" | tee -a "${GITHUB_OUTPUT}"
+          echo "tested=${tested}" | tee -a "${GITHUB_OUTPUT}"
+      - if: ${{ steps.key.outputs.tested != 'true' }}
+        name: Build and push test image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/386,linux/amd64
+          push: true
+          tags: ${{ env.TEST_IMAGE }}:build-${{ steps.key.outputs.key }}
+      - if: ${{ steps.key.outputs.tested != 'true' }}
+        name: Name test image
+        id: push
+        run: |
+          echo "image=${TEST_IMAGE}@${{ steps.build.outputs.digest }}" | tee -a "${GITHUB_OUTPUT}"
+
+  faucet:
+    name: "FAUCET"
+    needs: build
+    if: ${{ needs.build.outputs.tested != 'true' }}
+    permissions:
+      contents: read
+      packages: read
+    uses: c65sdn/faucet/.github/workflows/tests-integration.yml@main
+    with:
+      image: ${{ needs.build.outputs.image }}
+
+  tested:
+    name: "Mark image as tested"
+    runs-on: ubuntu-latest
+    needs: [build, faucet]
+    permissions:
+      packages: write
+    steps:
+      - name: Login to GitHub container registry
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Tag image
+        run: |
+          docker buildx imagetools create \
+            --tag "${TEST_IMAGE}:tested-${{ needs.build.outputs.key }}" \
+            "${{ needs.build.outputs.image }}"
+
+  release:
+    name: "Release docker image"
+    runs-on: ubuntu-latest
+    needs: [build, tested]
+    if: ${{ !failure() && !cancelled() && github.event_name == 'push' }}
+    environment:
+      name: "release"
+    permissions:
+      contents: write
+      packages: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Choose version
+        id: version
+        run: |
+          last="$(gh release view --json tagName --jq .tagName)"
+          if git diff --quiet "${last}" HEAD -- Dockerfile bin etc; then
+            echo "The image has not changed since ${last}"
+          else
+            echo "version=${last%.*}.$((${last##*.} + 1))" | tee -a "${GITHUB_OUTPUT}"
+          fi
+      - if: ${{ steps.version.outputs.version }}
+        name: Login to GitHub container registry
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - if: ${{ steps.version.outputs.version }}
+        name: Login to Docker Hub
+        uses: docker/login-action@v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+      - if: ${{ steps.version.outputs.version }}
+        name: Publish tested image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          docker buildx imagetools create \
+            --tag "${RELEASE_IMAGE}:${VERSION}" \
+            --tag "${RELEASE_IMAGE}:latest" \
+            "${TEST_IMAGE}:tested-${{ needs.build.outputs.key }}"
+          gh release create "${VERSION}" --target "${GITHUB_SHA}" --title "${VERSION}" --generate-notes
