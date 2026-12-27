@@ -68,6 +68,9 @@ jobs:
     name: "FAUCET"
     needs: build
     if: ${{ needs.build.outputs.tested != 'true' }}
+    permissions:
+      contents: read
+      packages: read
     uses: c65sdn/faucet/.github/workflows/tests-integration.yml@main
     with:
       image: ${{ needs.build.outputs.image }}
