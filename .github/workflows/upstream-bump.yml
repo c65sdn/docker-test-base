@@ -1,0 +1,34 @@
+name: Check for new Open vSwitch and Mininet releases
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    name: "Open update pull request"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+      - name: Update versions
+        id: bump
+        run: |
+          title="$(tools/bump_versions.sh)"
+          echo "title=${title}" | tee -a "${GITHUB_OUTPUT}"
+      - if: ${{ steps.bump.outputs.title }}
+        name: Open pull request
+        uses: peter-evans/create-pull-request@v8
+        with:
+          branch: upstream-bump
+          delete-branch: true
+          commit-message: ${{ steps.bump.outputs.title }}
+          title: ${{ steps.bump.outputs.title }}
+          body: |
+            1. Select **Approve workflows to run** below. This builds the image and runs FAUCET's integration tests on it.
+            2. Merge once they pass. This releases the tested image to Docker Hub.

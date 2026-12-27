@@ -11,3 +11,9 @@ Built images are available on Docker Hub so that you don't need to build your ow
 Images are available for the following architectures:
 
 * `amd64 <https://hub.docker.com/r/faucet/test-base/>`_
+
+Releases
+--------
+
+New Open vSwitch and Mininet versions are proposed, tested and released by
+GitHub Actions. See `docs/releasing.md <docs/releasing.md>`_.
